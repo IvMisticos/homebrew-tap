@@ -1,0 +1,86 @@
+name: Bump netbird formula
+
+# Dependabot has no Homebrew ecosystem, so it cannot bump a formula. This
+# workflow fills that gap: it checks the latest netbird release (release
+# candidates included) and opens a PR updating Formula/netbird.rb when a newer
+# version is out.
+
+on:
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compute update
+        id: update
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          formula="Formula/netbird.rb"
+          current="$(sed -n 's/^  version "\(.*\)"/\1/p' "$formula")"
+
+          # First entry is the most recent release, prereleases included.
+          tag="$(gh api repos/netbirdio/netbird/releases --jq '.[0].tag_name')"
+          latest="${tag#v}"
+          echo "current=$current latest=$latest"
+
+          if [ "$current" = "$latest" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          gh release download "$tag" --repo netbirdio/netbird \
+            --pattern "netbird_${latest}_checksums.txt" --output checksums.txt
+
+          # asset suffix -> sha256, for the platforms the formula ships.
+          declare -A shas
+          for asset in darwin_amd64 darwin_arm64 linux_amd64 linux_armv6 linux_arm64; do
+            s="$(awk -v f="netbird_${latest}_${asset}.tar.gz" '$2==f {print $1}' checksums.txt)"
+            [ -n "$s" ] || { echo "missing checksum for $asset"; exit 1; }
+            shas[$asset]="$s"
+          done
+
+          sed -i "s/^  version \".*\"/  version \"${latest}\"/" "$formula"
+
+          # Rewrite each sha256 line using the asset named on the url line above it.
+          awk -v d="${shas[darwin_amd64]}" -v e="${shas[darwin_arm64]}" \
+              -v a="${shas[linux_amd64]}" -v v="${shas[linux_armv6]}" \
+              -v r="${shas[linux_arm64]}" '
+            /_darwin_amd64\.tar\.gz/ { cur=d }
+            /_darwin_arm64\.tar\.gz/ { cur=e }
+            /_linux_amd64\.tar\.gz/  { cur=a }
+            /_linux_armv6\.tar\.gz/  { cur=v }
+            /_linux_arm64\.tar\.gz/  { cur=r }
+            /^\s*sha256 "/ && cur { sub(/"[0-9a-f]+"/, "\"" cur "\""); cur="" }
+            { print }
+          ' "$formula" > "$formula.tmp" && mv "$formula.tmp" "$formula"
+
+          rm -f checksums.txt
+          {
+            echo "changed=true"
+            echo "latest=$latest"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Create pull request
+        if: steps.update.outputs.changed == 'true'
+        uses: peter-evans/create-pull-request@v6
+        with:
+          commit-message: "Bump netbird to ${{ steps.update.outputs.latest }}"
+          title: "Bump netbird to ${{ steps.update.outputs.latest }}"
+          body: |
+            Automated bump of `Formula/netbird.rb` to netbird
+            `${{ steps.update.outputs.latest }}` (release candidates tracked).
+          branch: bump-netbird
+          base: main
+          delete-branch: true
