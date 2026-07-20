@@ -1,9 +1,10 @@
 name: Bump netbird formula
 
-# Dependabot has no Homebrew ecosystem, so it cannot bump a formula. This
-# workflow fills that gap: it checks the latest netbird release (release
-# candidates included) and opens a PR updating Formula/netbird.rb when a newer
-# version is out.
+# Dependabot has no Homebrew ecosystem, so it cannot bump a formula/cask. This
+# workflow fills that gap: it finds the highest netbird version by semantic
+# version (release candidates included, so 0.75.0-rc.1 outranks the
+# more-recently-published 0.74.7) and opens a PR updating both
+# Formula/netbird.rb and Casks/netbird-ui.rb when a newer version exists.
 
 on:
   schedule:
@@ -17,22 +18,26 @@ permissions:
 jobs:
   bump:
     runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Compute update
         id: update
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
 
           formula="Formula/netbird.rb"
+          cask="Casks/netbird-ui.rb"
           current="$(sed -n 's/^  version "\(.*\)"/\1/p' "$formula")"
 
-          # First entry is the most recent release, prereleases included.
-          tag="$(gh api repos/netbirdio/netbird/releases --jq '.[0].tag_name')"
-          latest="${tag#v}"
+          # Highest published version by semver precedence, prereleases included.
+          latest="$(gh api --paginate repos/netbirdio/netbird/releases \
+              --jq '.[] | select(.draft==false) | .tag_name' \
+            | sed 's/^v//' \
+            | ruby -e 'require "rubygems"; v=STDIN.readlines.map(&:strip).reject(&:empty?); puts v.max_by{|x| Gem::Version.new(x)}')"
+          tag="v${latest}"
           echo "current=$current latest=$latest"
 
           if [ "$current" = "$latest" ]; then
@@ -40,23 +45,37 @@ jobs:
             exit 0
           fi
 
-          gh release download "$tag" --repo netbirdio/netbird \
-            --pattern "netbird_${latest}_checksums.txt" --output checksums.txt
+          tmp="$(mktemp -d)"
 
-          # asset suffix -> sha256, for the platforms the formula ships.
-          declare -A shas
-          for asset in darwin_amd64 darwin_arm64 linux_amd64 linux_armv6 linux_arm64; do
-            s="$(awk -v f="netbird_${latest}_${asset}.tar.gz" '$2==f {print $1}' checksums.txt)"
-            [ -n "$s" ] || { echo "missing checksum for $asset"; exit 1; }
-            shas[$asset]="$s"
+          # Formula SHAs come from the release checksums file.
+          gh release download "$tag" --repo netbirdio/netbird \
+            --pattern "netbird_${latest}_checksums.txt" --output "$tmp/checksums.txt"
+          sha_from_checksums() {
+            awk -v f="netbird_${latest}_$1" '$2==f {print $1}' "$tmp/checksums.txt"
+          }
+
+          # Cask SHAs are computed from the signed .zip assets (not in checksums).
+          gh release download "$tag" --repo netbirdio/netbird \
+            --pattern "netbird-ui_${latest}_darwin_amd64_signed.zip" --output "$tmp/ui_amd64.zip"
+          gh release download "$tag" --repo netbirdio/netbird \
+            --pattern "netbird-ui_${latest}_darwin_arm64_signed.zip" --output "$tmp/ui_arm64.zip"
+
+          d="$(sha_from_checksums darwin_amd64.tar.gz)"
+          e="$(sha_from_checksums darwin_arm64.tar.gz)"
+          a="$(sha_from_checksums linux_amd64.tar.gz)"
+          v="$(sha_from_checksums linux_armv6.tar.gz)"
+          r="$(sha_from_checksums linux_arm64.tar.gz)"
+          ui_amd64="$(sha256sum "$tmp/ui_amd64.zip" | cut -d' ' -f1)"
+          ui_arm64="$(sha256sum "$tmp/ui_arm64.zip" | cut -d' ' -f1)"
+
+          for s in "$d" "$e" "$a" "$v" "$r" "$ui_amd64" "$ui_arm64"; do
+            [ -n "$s" ] || { echo "missing a checksum; aborting"; exit 1; }
           done
 
-          sed -i "s/^  version \".*\"/  version \"${latest}\"/" "$formula"
+          sed -i "s/^  version \".*\"/  version \"${latest}\"/" "$formula" "$cask"
 
-          # Rewrite each sha256 line using the asset named on the url line above it.
-          awk -v d="${shas[darwin_amd64]}" -v e="${shas[darwin_arm64]}" \
-              -v a="${shas[linux_amd64]}" -v v="${shas[linux_armv6]}" \
-              -v r="${shas[linux_arm64]}" '
+          # Rewrite each formula sha256 using the asset named on the url line above it.
+          awk -v d="$d" -v e="$e" -v a="$a" -v v="$v" -v r="$r" '
             /_darwin_amd64\.tar\.gz/ { cur=d }
             /_darwin_arm64\.tar\.gz/ { cur=e }
             /_linux_amd64\.tar\.gz/  { cur=a }
@@ -66,21 +85,36 @@ jobs:
             { print }
           ' "$formula" > "$formula.tmp" && mv "$formula.tmp" "$formula"
 
-          rm -f checksums.txt
+          # Same for the cask's two signed-zip SHAs.
+          awk -v amd="$ui_amd64" -v arm="$ui_arm64" '
+            /_darwin_amd64_signed\.zip/ { cur=amd }
+            /_darwin_arm64_signed\.zip/ { cur=arm }
+            /^\s*sha256 "/ && cur { sub(/"[0-9a-f]+"/, "\"" cur "\""); cur="" }
+            { print }
+          ' "$cask" > "$cask.tmp" && mv "$cask.tmp" "$cask"
+
+          rm -rf "$tmp"
           {
             echo "changed=true"
             echo "latest=$latest"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Create pull request
+      - name: Open pull request
         if: steps.update.outputs.changed == 'true'
-        uses: peter-evans/create-pull-request@v6
-        with:
-          commit-message: "Bump netbird to ${{ steps.update.outputs.latest }}"
-          title: "Bump netbird to ${{ steps.update.outputs.latest }}"
-          body: |
-            Automated bump of `Formula/netbird.rb` to netbird
-            `${{ steps.update.outputs.latest }}` (release candidates tracked).
-          branch: bump-netbird
-          base: main
-          delete-branch: true
+        run: |
+          set -euo pipefail
+          latest="${{ steps.update.outputs.latest }}"
+          branch="bump-netbird-${latest}"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$branch"
+          git add Formula/netbird.rb Casks/netbird-ui.rb
+          git commit -m "Bump netbird to ${latest}"
+          git push -f -u origin "$branch"
+
+          if ! gh pr view "$branch" --json state --jq '.state' 2>/dev/null | grep -q OPEN; then
+            gh pr create --base main --head "$branch" \
+              --title "Bump netbird to ${latest}" \
+              --body "Automated bump of \`Formula/netbird.rb\` and \`Casks/netbird-ui.rb\` to netbird \`${latest}\` (release candidates tracked, selected by semantic version)."
+          fi
