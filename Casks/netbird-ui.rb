@@ -1,14 +1,14 @@
 # Kept up to date by .github/workflows/bump-netbird.yml.
 cask "netbird-ui" do
-  version "0.75.0-rc.6"
+  version "0.75.0"
 
   if Hardware::CPU.intel?
     url "https://github.com/netbirdio/netbird/releases/download/v#{version}/netbird-ui_#{version}_darwin_amd64_signed.zip"
-    sha256 "750167607ba4528184c5c6345bacf77a2bd5ac17b95b12cdcfa2bdf49a01f9d8"
+    sha256 "6de90e8bcdf68d92ed30b3f3e0b4f0f6c85dc8607902c0b9a8c1d9f5a1d98b0f"
     app "netbird_ui_darwin", target: "Netbird UI.app"
   else
     url "https://github.com/netbirdio/netbird/releases/download/v#{version}/netbird-ui_#{version}_darwin_arm64_signed.zip"
-    sha256 "6b1f1461d06e61d370c6a6cd4b76c2acb4f85e46ef8c4a375343e2dc91d81985"
+    sha256 "292ee8ae477512da0b3592b35fd4e6d5652c68cce76db974093ff8719249f16c"
     app "netbird_ui_darwin", target: "Netbird UI.app"
   end
 
